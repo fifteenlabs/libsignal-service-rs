@@ -363,85 +363,62 @@ mod tests {
         assert_eq!(skewed.server_delivery_age(), Duration::ZERO);
     }
 
-    mod urgency {
-        use super::super::*;
-        use crate::proto::{
-            sync_message::{self, request::Type, Content},
-            DecryptionErrorMessage, EditMessage, ReceiptMessage, StoryMessage,
-            TypingMessage,
-        };
+    fn sync(message: impl Into<SyncMessage>) -> ContentBody {
+        message.into().into()
+    }
 
-        fn sync(content: Content) -> ContentBody {
-            ContentBody::SynchronizeMessage(SyncMessage {
-                content: Some(content),
+    fn request(r#type: sync_message::request::Type) -> ContentBody {
+        sync(sync_message::Request {
+            r#type: Some(r#type.into()),
+        })
+    }
+
+    // Each value is the one Signal-Android (SignalServiceMessageSender) and
+    // Desktop (SendMessage.preload.ts) send. Urgent wakes the recipient's
+    // phone with a push, so a wrong `true` costs every peer a wake-up.
+    #[test]
+    fn urgency_matches_the_official_clients() {
+        use sync_message::request::Type;
+
+        let urgent: &[ContentBody] = &[
+            DataMessage::default().into(),
+            EditMessage::default().into(),
+            CallMessage::default().into(),
+            sync(SyncMessage {
+                read: vec![sync_message::Read::default()],
                 ..Default::default()
-            })
+            }),
+            request(Type::Contacts),
+            request(Type::Keys),
+        ];
+        let not_urgent: &[ContentBody] = &[
+            ReceiptMessage::default().into(),
+            TypingMessage::default().into(),
+            NullMessage::default().into(),
+            ContentBody::DecryptionErrorMessage(Default::default()),
+            StoryMessage::default().into(),
+            sync(SyncMessage {
+                viewed: vec![sync_message::Viewed::default()],
+                ..Default::default()
+            }),
+            sync(sync_message::Sent::default()),
+            sync(sync_message::Blocked::default()),
+            sync(sync_message::ViewOnceOpen::default()),
+            sync(sync_message::Configuration::default()),
+            sync(sync_message::FetchLatest::default()),
+            sync(sync_message::MessageRequestResponse::default()),
+            sync(sync_message::CallEvent::default()),
+            sync(sync_message::DeleteForMe::default()),
+            request(Type::Blocked),
+            request(Type::Configuration),
+            sync(SyncMessage::default()),
+        ];
+
+        for body in urgent {
+            assert!(body.is_urgent(), "should be urgent: {body:?}");
         }
-
-        fn request(r#type: Type) -> ContentBody {
-            sync(Content::Request(sync_message::Request {
-                r#type: Some(r#type.into()),
-            }))
-        }
-
-        // Each value is the one Signal-Android (SignalServiceMessageSender)
-        // and Desktop (SendMessage.preload.ts) send. Urgent wakes the
-        // recipient's phone with a push, so a wrong `true` costs every peer a
-        // wake-up.
-        #[test]
-        fn urgency_matches_the_official_clients() {
-            let urgent = [
-                ContentBody::DataMessage(DataMessage::default()),
-                ContentBody::EditMessage(EditMessage::default()),
-                ContentBody::CallMessage(CallMessage::default()),
-                ContentBody::SynchronizeMessage(SyncMessage {
-                    read: vec![sync_message::Read::default()],
-                    ..Default::default()
-                }),
-                request(Type::Contacts),
-                request(Type::Keys),
-            ];
-            let not_urgent = [
-                ContentBody::ReceiptMessage(ReceiptMessage::default()),
-                ContentBody::TypingMessage(TypingMessage::default()),
-                ContentBody::NullMessage(NullMessage::default()),
-                ContentBody::DecryptionErrorMessage(
-                    DecryptionErrorMessage::default(),
-                ),
-                ContentBody::StoryMessage(StoryMessage::default()),
-                ContentBody::SynchronizeMessage(SyncMessage {
-                    viewed: vec![sync_message::Viewed::default()],
-                    ..Default::default()
-                }),
-                sync(Content::Sent(sync_message::Sent::default())),
-                sync(Content::Blocked(sync_message::Blocked::default())),
-                sync(Content::ViewOnceOpen(
-                    sync_message::ViewOnceOpen::default(),
-                )),
-                sync(Content::Configuration(
-                    sync_message::Configuration::default(),
-                )),
-                sync(
-                    Content::FetchLatest(sync_message::FetchLatest::default()),
-                ),
-                sync(Content::MessageRequestResponse(
-                    sync_message::MessageRequestResponse::default(),
-                )),
-                sync(Content::CallEvent(sync_message::CallEvent::default())),
-                sync(
-                    Content::DeleteForMe(sync_message::DeleteForMe::default()),
-                ),
-                request(Type::Blocked),
-                request(Type::Configuration),
-                ContentBody::SynchronizeMessage(SyncMessage::default()),
-            ];
-
-            for body in urgent {
-                assert!(body.is_urgent(), "should be urgent: {body:?}");
-            }
-            for body in not_urgent {
-                assert!(!body.is_urgent(), "should not be urgent: {body:?}");
-            }
+        for body in not_urgent {
+            assert!(!body.is_urgent(), "should not be urgent: {body:?}");
         }
     }
 }
