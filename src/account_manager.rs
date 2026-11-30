@@ -248,7 +248,7 @@ impl AccountManager {
                     )?),
                     identity_key: *identity_key_pair.identity_key(),
                     pq_pre_keys: None,
-                    pq_last_resort_key: Some(KyberPreKeyEntity::try_from(
+                    pq_last_resort_pre_key: Some(KyberPreKeyEntity::try_from(
                         &pq_last_resort_key,
                     ))
                     .transpose()?,
@@ -335,7 +335,7 @@ impl AccountManager {
                                 .collect::<Result<_, _>>()
                         })
                         .transpose()?,
-                    pq_last_resort_key: None,
+                    pq_last_resort_pre_key: None,
                 },
             )
             .await?;

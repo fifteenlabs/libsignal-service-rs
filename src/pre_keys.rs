@@ -461,8 +461,10 @@ pub struct PreKeyState {
     pub signed_pre_key: Option<SignedPreKeyEntity>,
     #[serde(with = "serde_identity_key")]
     pub identity_key: IdentityKey,
+    /// The server reads this as `pqLastResortPreKey` and silently ignores
+    /// any other spelling, keeping whatever last-resort key it already holds.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub pq_last_resort_key: Option<KyberPreKeyEntity>,
+    pub pq_last_resort_pre_key: Option<KyberPreKeyEntity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pq_pre_keys: Option<Vec<KyberPreKeyEntity>>,
 }
@@ -598,4 +600,62 @@ where
         .collect();
     stale.sort_by_key(|x| std::cmp::Reverse(x.1));
     stale
+}
+
+#[cfg(test)]
+mod tests {
+    use libsignal_protocol::{IdentityKeyPair, KeyPair};
+
+    use super::*;
+
+    fn entity(key_id: u32) -> KyberPreKeyEntity {
+        KyberPreKeyEntity {
+            key_id,
+            public_key: vec![key_id as u8],
+            signature: vec![0],
+        }
+    }
+
+    // Field names must match Signal-Server's SetKeysRequest exactly: Jackson
+    // drops unknown properties, so a misspelt key uploads nothing and the
+    // server's consistency check (POST /v2/keys/check) can never pass again.
+    #[test]
+    fn pre_key_state_uses_the_server_field_names() {
+        let mut rng = rand::rng();
+        let identity = IdentityKeyPair::generate(&mut rng);
+        let ec = KeyPair::generate(&mut rng);
+        let state = PreKeyState {
+            pre_keys: Some(vec![PreKeyEntity {
+                key_id: 1,
+                public_key: ec.public_key.serialize().to_vec(),
+            }]),
+            signed_pre_key: Some(SignedPreKeyEntity {
+                key_id: 2,
+                public_key: ec.public_key.serialize().to_vec(),
+                signature: vec![0],
+            }),
+            identity_key: *identity.identity_key(),
+            pq_last_resort_pre_key: Some(entity(3)),
+            pq_pre_keys: Some(vec![entity(4)]),
+        };
+
+        let json = serde_json::to_value(&state).unwrap();
+        let mut keys: Vec<&str> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "identityKey",
+                "pqLastResortPreKey",
+                "pqPreKeys",
+                "preKeys",
+                "signedPreKey"
+            ]
+        );
+    }
 }
