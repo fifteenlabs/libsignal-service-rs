@@ -3,8 +3,9 @@ use std::{collections::HashMap, convert::TryInto};
 use crate::{
     configuration::Endpoint,
     groups_v2::{
-        model::{Group, GroupChanges},
+        model::{Group, GroupChanges, GroupJoinInfo},
         operations::{GroupDecodingError, GroupOperations},
+        GroupInviteLink,
     },
     prelude::{PushService, ServiceError},
     proto::GroupContextV2,
@@ -309,10 +310,77 @@ impl<C: CredentialsCache> GroupsManager<C> {
         let authorization =
             self.group_authorization(csprng, master_key_bytes).await?;
         self.identified_push_service
-            .patch_group(authorization, actions)
+            .patch_group(authorization, actions, None)
             .await
     }
 
+    /// For a non-member: joining or asking to join through the link, or
+    /// withdrawing that request. Returns the server-signed change.
+    pub async fn modify_group_from_invite_link<R: Rng + CryptoRng>(
+        &mut self,
+        csprng: &mut R,
+        link: &GroupInviteLink,
+        actions: crate::proto::group_change::Actions,
+    ) -> Result<crate::proto::GroupChange, ServiceError> {
+        let authorization =
+            self.group_authorization(csprng, &link.master_key).await?;
+        self.identified_push_service
+            .patch_group(authorization, actions, Some(&link.password))
+            .await
+    }
+
+    /// What the link's holder may see of the group before joining.
+    pub async fn group_join_info<R: Rng + CryptoRng>(
+        &mut self,
+        csprng: &mut R,
+        link: &GroupInviteLink,
+    ) -> Result<GroupJoinInfo, ServiceError> {
+        let group_secret_params = secret_params(&link.master_key)?;
+        let authorization = self
+            .get_authorization_for_today(csprng, group_secret_params)
+            .await?;
+        let info = self
+            .identified_push_service
+            .get_group_join_info(authorization, &link.password)
+            .await?;
+        Ok(GroupOperations::new(group_secret_params)
+            .decrypt_group_join_info(info)?)
+    }
+
+    pub fn server_public_params(&self) -> &ServerPublicParams {
+        &self.server_public_params
+    }
+
+    /// Encrypts and uploads a group avatar; returns the key for
+    /// `GroupOperations::build_modify_avatar_action`.
+    pub async fn upload_avatar<R: Rng + CryptoRng>(
+        &mut self,
+        csprng: &mut R,
+        master_key_bytes: &[u8],
+        avatar: &[u8],
+    ) -> Result<String, ServiceError> {
+        let group_secret_params = secret_params(master_key_bytes)?;
+        let ciphertext = GroupOperations::new(group_secret_params)
+            .encrypt_avatar(avatar, csprng);
+        let authorization = self
+            .get_authorization_for_today(csprng, group_secret_params)
+            .await?;
+        let form = self
+            .identified_push_service
+            .get_group_avatar_upload_form(authorization)
+            .await?;
+        let key = form.key.clone();
+        // Group avatars live at the CDN's root; the key carries the path.
+        self.identified_push_service
+            .upload_to_cdn0(
+                "",
+                form.into(),
+                "file".into(),
+                std::io::Cursor::new(ciphertext),
+            )
+            .await?;
+        Ok(key)
+    }
     #[tracing::instrument(
         skip(self, group_secret_params),
         fields(path = %path[..4.min(path.len())]),
@@ -352,6 +420,17 @@ impl<C: CredentialsCache> GroupsManager<C> {
             _ => Ok(None),
         }
     }
+}
+
+fn secret_params(
+    master_key_bytes: &[u8],
+) -> Result<GroupSecretParams, ServiceError> {
+    let master_key = GroupMasterKey::new(
+        master_key_bytes
+            .try_into()
+            .map_err(|_| ServiceError::GroupsV2Error)?,
+    );
+    Ok(GroupSecretParams::derive_from_master_key(master_key))
 }
 
 pub fn decrypt_group(

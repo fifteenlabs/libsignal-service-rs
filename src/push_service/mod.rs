@@ -1,3 +1,4 @@
+use base64::prelude::*;
 use std::{sync::LazyLock, time::Duration};
 
 use crate::{
@@ -118,10 +119,9 @@ impl PushService {
         }
 
         let client = reqwest::ClientBuilder::new()
-            .tls_certs_only([reqwest::Certificate::from_pem(
-                cfg.certificate_authority.as_bytes(),
-            )
-            .unwrap()])
+            .tls_certs_only(cfg.certificate_authorities.iter().map(|ca| {
+                reqwest::Certificate::from_pem(ca.as_bytes()).unwrap()
+            }))
             .connect_timeout(Duration::from_secs(10))
             // Not a total timeout: attachments take as long as they take to transfer.
             .read_timeout(Duration::from_secs(65))
@@ -264,6 +264,27 @@ impl PushService {
         .await
     }
 
+    pub(crate) async fn get_group_join_info(
+        &mut self,
+        credentials: HttpAuth,
+        invite_link_password: &[u8],
+    ) -> Result<crate::proto::GroupJoinInfo, ServiceError> {
+        self.request(
+            Method::GET,
+            Endpoint::storage(format!(
+                "/v1/groups/join/{}",
+                BASE64_URL_SAFE_NO_PAD.encode(invite_link_password)
+            )),
+            HttpAuthOverride::Identified(credentials),
+        )?
+        .send()
+        .await?
+        .service_error_for_status()
+        .await?
+        .protobuf()
+        .await
+    }
+
     /// Apply a change-set to a group.
     ///
     /// `actions.version` must be the group's current revision plus one; anything else
@@ -273,20 +294,48 @@ impl PushService {
     /// The response is the change as the server signed it, with those two fields
     /// populated so the signature binds to this group. Members receive those bytes
     /// inside a `GroupContextV2` and can apply the change without a fetch.
+    ///
+    /// `invite_link_password` is for a non-member joining, or asking to join,
+    /// through the group's invite link; members pass `None`.
     pub(crate) async fn patch_group(
         &mut self,
         credentials: HttpAuth,
         actions: crate::proto::group_change::Actions,
+        invite_link_password: Option<&[u8]>,
     ) -> Result<crate::proto::GroupChange, ServiceError> {
+        let path = match invite_link_password {
+            Some(password) => format!(
+                "/v1/groups/?inviteLinkPassword={}",
+                BASE64_URL_SAFE_NO_PAD.encode(password)
+            ),
+            None => "/v1/groups/".into(),
+        };
         self.request(
             Method::PATCH,
-            Endpoint::storage("/v1/groups/"),
+            Endpoint::storage(path),
             HttpAuthOverride::Identified(credentials),
         )?
         .protobuf(actions)
         .send()
         .await?
         .service_error_for_status_with(patch_group_errors)
+        .await?
+        .protobuf()
+        .await
+    }
+
+    pub(crate) async fn get_group_avatar_upload_form(
+        &mut self,
+        credentials: HttpAuth,
+    ) -> Result<crate::proto::AvatarUploadAttributes, ServiceError> {
+        self.request(
+            Method::GET,
+            Endpoint::storage("/v1/groups/avatar/form"),
+            HttpAuthOverride::Identified(credentials),
+        )?
+        .send()
+        .await?
+        .service_error_for_status()
         .await?
         .protobuf()
         .await

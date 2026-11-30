@@ -55,6 +55,22 @@ impl AttachmentV2UploadAttributes {
     }
 }
 
+impl From<crate::proto::AvatarUploadAttributes>
+    for AttachmentV2UploadAttributes
+{
+    fn from(form: crate::proto::AvatarUploadAttributes) -> Self {
+        Self {
+            key: form.key,
+            credential: form.credential,
+            acl: form.acl,
+            algorithm: form.algorithm,
+            date: form.date,
+            policy: form.policy,
+            signature: form.signature,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttachmentUploadForm {
@@ -210,7 +226,10 @@ impl PushService {
             if response.status() != StatusCode::PARTIAL_CONTENT {
                 let status = response.status();
                 let body = response.text().await?;
-                return Err(ServiceError::UnhandledResponseCode { status, body });
+                return Err(ServiceError::UnhandledResponseCode {
+                    status,
+                    body,
+                });
             }
 
             if response
