@@ -226,7 +226,10 @@ impl PushService {
             if response.status() != StatusCode::PARTIAL_CONTENT {
                 let status = response.status();
                 let body = response.text().await?;
-                return Err(ServiceError::UnhandledResponseCode { status, body });
+                return Err(ServiceError::UnhandledResponseCode {
+                    status,
+                    body,
+                });
             }
 
             if response
