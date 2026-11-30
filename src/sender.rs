@@ -448,6 +448,7 @@ where
             };
             if let Some(body) = sync_body {
                 debug!("sending multi-device sync message");
+                let urgent = body.is_urgent();
                 self.try_send_message(
                     self.local_aci.into(),
                     None,
@@ -455,7 +456,7 @@ where
                     timestamp,
                     false,
                     false,
-                    true,
+                    urgent,
                 )
                 .await?;
             }
@@ -524,6 +525,7 @@ where
             {
                 // Note: the result of sending a sync message is not included in results
                 // See Signal Android `SignalServiceMessageSender.java:2817`
+                let urgent = sync_message.is_urgent();
                 if let Err(error) = self
                     .try_send_message(
                         self.local_aci.into(),
@@ -532,7 +534,7 @@ where
                         timestamp,
                         false, // XXX: maybe the sync device does want a PNI signature?
                         false,
-                        true,
+                        urgent,
                     )
                     .await
                 {
@@ -603,13 +605,15 @@ where
 
         let plaintext = PlaintextContent::from(error_message);
 
+        // Not urgent, as Signal-Android sends retry receipts: the sender's
+        // phone resends when it next connects.
         self.try_send_content(
             *recipient,
             None,
             OutgoingContent::Plaintext(&plaintext),
             Utc::now().timestamp_millis() as u64,
             false,
-            true,
+            false,
         )
         .await?;
 
@@ -923,11 +927,12 @@ where
         sync: impl Into<SyncMessage>,
     ) -> Result<(), MessageSenderError> {
         if self.is_multi_device().await {
-            let content = sync.into().into();
+            let content: ContentBody = sync.into().into();
             let timestamp = Utc::now().timestamp_millis() as u64;
             debug!(
                 "sending multi-device sync message with content {content:?}"
             );
+            let urgent = content.is_urgent();
             self.try_send_message(
                 self.local_aci.into(),
                 None,
@@ -935,7 +940,7 @@ where
                 timestamp,
                 false,
                 false,
-                true,
+                urgent,
             )
             .await?;
         }

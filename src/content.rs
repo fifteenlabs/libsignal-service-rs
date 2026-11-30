@@ -200,6 +200,41 @@ impl NullMessage {
 }
 
 impl ContentBody {
+    /// Whether this content goes out with the envelope's `urgent` flag, as
+    /// Signal-Android and Desktop send it. The server pushes an urgent message
+    /// to wake the recipient's phone; anything else waits until the device next
+    /// connects.
+    ///
+    /// Messages people read (data and edit messages) are urgent, and so are the
+    /// three syncs another device of ours has to act on promptly: read syncs,
+    /// so a notification read here is cleared there, and requests for contacts
+    /// and for keys. Receipts, typing, retry requests, stories, sent
+    /// transcripts and every other sync are not. Call messages default to
+    /// urgent, but their urgency varies per message (ICE updates are not), so
+    /// callers sending calls pass the flag themselves.
+    pub fn is_urgent(&self) -> bool {
+        use crate::proto::sync_message::{request::Type, Content};
+
+        match self {
+            Self::DataMessage(_)
+            | Self::EditMessage(_)
+            | Self::CallMessage(_) => true,
+            Self::SynchronizeMessage(sync) => {
+                !sync.read.is_empty()
+                    || matches!(
+                        &sync.content,
+                        Some(Content::Request(request))
+                            if matches!(request.r#type(), Type::Contacts | Type::Keys)
+                    )
+            },
+            Self::NullMessage(_)
+            | Self::ReceiptMessage(_)
+            | Self::TypingMessage(_)
+            | Self::DecryptionErrorMessage(_)
+            | Self::StoryMessage(_) => false,
+        }
+    }
+
     pub fn into_proto(self) -> crate::proto::Content {
         use crate::proto::content::Content;
 
@@ -326,5 +361,87 @@ mod tests {
         assert_eq!(metadata(None).server_delivery_age(), Duration::ZERO);
         let skewed = metadata(Some(TimeDelta::seconds(-5)));
         assert_eq!(skewed.server_delivery_age(), Duration::ZERO);
+    }
+
+    mod urgency {
+        use super::super::*;
+        use crate::proto::{
+            sync_message::{self, request::Type, Content},
+            DecryptionErrorMessage, EditMessage, ReceiptMessage, StoryMessage,
+            TypingMessage,
+        };
+
+        fn sync(content: Content) -> ContentBody {
+            ContentBody::SynchronizeMessage(SyncMessage {
+                content: Some(content),
+                ..Default::default()
+            })
+        }
+
+        fn request(r#type: Type) -> ContentBody {
+            sync(Content::Request(sync_message::Request {
+                r#type: Some(r#type.into()),
+            }))
+        }
+
+        // Each value is the one Signal-Android (SignalServiceMessageSender)
+        // and Desktop (SendMessage.preload.ts) send. Urgent wakes the
+        // recipient's phone with a push, so a wrong `true` costs every peer a
+        // wake-up.
+        #[test]
+        fn urgency_matches_the_official_clients() {
+            let urgent = [
+                ContentBody::DataMessage(DataMessage::default()),
+                ContentBody::EditMessage(EditMessage::default()),
+                ContentBody::CallMessage(CallMessage::default()),
+                ContentBody::SynchronizeMessage(SyncMessage {
+                    read: vec![sync_message::Read::default()],
+                    ..Default::default()
+                }),
+                request(Type::Contacts),
+                request(Type::Keys),
+            ];
+            let not_urgent = [
+                ContentBody::ReceiptMessage(ReceiptMessage::default()),
+                ContentBody::TypingMessage(TypingMessage::default()),
+                ContentBody::NullMessage(NullMessage::default()),
+                ContentBody::DecryptionErrorMessage(
+                    DecryptionErrorMessage::default(),
+                ),
+                ContentBody::StoryMessage(StoryMessage::default()),
+                ContentBody::SynchronizeMessage(SyncMessage {
+                    viewed: vec![sync_message::Viewed::default()],
+                    ..Default::default()
+                }),
+                sync(Content::Sent(sync_message::Sent::default())),
+                sync(Content::Blocked(sync_message::Blocked::default())),
+                sync(Content::ViewOnceOpen(
+                    sync_message::ViewOnceOpen::default(),
+                )),
+                sync(Content::Configuration(
+                    sync_message::Configuration::default(),
+                )),
+                sync(
+                    Content::FetchLatest(sync_message::FetchLatest::default()),
+                ),
+                sync(Content::MessageRequestResponse(
+                    sync_message::MessageRequestResponse::default(),
+                )),
+                sync(Content::CallEvent(sync_message::CallEvent::default())),
+                sync(
+                    Content::DeleteForMe(sync_message::DeleteForMe::default()),
+                ),
+                request(Type::Blocked),
+                request(Type::Configuration),
+                ContentBody::SynchronizeMessage(SyncMessage::default()),
+            ];
+
+            for body in urgent {
+                assert!(body.is_urgent(), "should be urgent: {body:?}");
+            }
+            for body in not_urgent {
+                assert!(!body.is_urgent(), "should not be urgent: {body:?}");
+            }
+        }
     }
 }
