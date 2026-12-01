@@ -399,7 +399,7 @@ where
                         timestamp,
                         include_pni_signature,
                         online,
-                        urgent,
+                        sync_message.is_urgent(),
                     )
                     .await;
             } else {
@@ -455,7 +455,7 @@ where
                     timestamp,
                     false,
                     false,
-                    true,
+                    body.is_urgent(),
                 )
                 .await?;
             }
@@ -532,7 +532,7 @@ where
                         timestamp,
                         false, // XXX: maybe the sync device does want a PNI signature?
                         false,
-                        true,
+                        sync_message.is_urgent(),
                     )
                     .await
                 {
@@ -603,13 +603,15 @@ where
 
         let plaintext = PlaintextContent::from(error_message);
 
+        // Not urgent, as Signal-Android sends retry receipts: the sender's
+        // phone resends when it next connects.
         self.try_send_content(
             *recipient,
             None,
             OutgoingContent::Plaintext(&plaintext),
             Utc::now().timestamp_millis() as u64,
             false,
-            true,
+            false,
         )
         .await?;
 
@@ -901,17 +903,18 @@ where
             },
         };
 
-        let msg = SyncMessage {
+        let msg = ContentBody::from(SyncMessage {
             content: Some(
                 crate::proto::sync_message::Content::MessageRequestResponse(
                     message_request_response,
                 ),
             ),
             ..SyncMessage::with_padding(&mut rng())
-        };
+        });
 
         let ts = Utc::now().timestamp_millis() as u64;
-        self.send_message(recipient, None, msg, ts, false, false, true)
+        let urgent = msg.is_urgent();
+        self.send_message(recipient, None, msg, ts, false, false, urgent)
             .await?;
 
         Ok(())
@@ -935,7 +938,7 @@ where
                 timestamp,
                 false,
                 false,
-                true,
+                content.is_urgent(),
             )
             .await?;
         }
