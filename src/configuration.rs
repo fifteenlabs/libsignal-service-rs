@@ -25,6 +25,7 @@ const SIGNAL_ROOT_CERTIFICATE_AUTHORITIES: [&str; 2] = [
 #[derive(Clone)]
 pub struct ServiceConfiguration {
     service_url: Url,
+    grpc_url: Url,
     storage_url: Url,
     cdn_urls: HashMap<u32, Url>,
     pub certificate_authorities: Vec<String>,
@@ -89,6 +90,7 @@ impl From<SignalServers> for libsignal_net::env::Env<'static> {
 #[derive(Debug)]
 pub enum Endpoint<'a> {
     Absolute(Url),
+    Grpc,
     Service {
         path: Cow<'a, str>,
     },
@@ -106,6 +108,7 @@ impl fmt::Display for Endpoint<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Endpoint::Absolute(url) => write!(f, "absolute URL {url}"),
+            Endpoint::Grpc => write!(f, "gRPC endpoint"),
             Endpoint::Service { path } => {
                 write!(f, "service API call to {path}")
             },
@@ -171,6 +174,7 @@ impl<'a> Endpoint<'a> {
                 Ok(url)
             },
             Endpoint::Absolute(url) => Ok(url),
+            Endpoint::Grpc => Ok(service_configuration.grpc_url.clone()),
         }
     }
 }
@@ -214,6 +218,7 @@ impl From<&SignalServers> for ServiceConfiguration {
             // see: https://github.com/signalapp/Signal-Desktop/blob/master/config/default.json
             SignalServers::Staging => ServiceConfiguration {
                 service_url: "https://chat.staging.signal.org".parse().unwrap(),
+                grpc_url: "https://grpc.chat.staging.signal.org".parse().unwrap(),
                 storage_url:"https://storage-staging.signal.org".parse().unwrap(),
                 cdn_urls: {
                     let mut map = HashMap::new();
@@ -234,6 +239,7 @@ impl From<&SignalServers> for ServiceConfiguration {
             SignalServers::Production => ServiceConfiguration {
                 service_url:
                     "https://chat.signal.org".parse().unwrap(),
+                grpc_url: "https://grpc.chat.signal.org".parse().unwrap(),
                 storage_url: "https://storage.signal.org".parse().unwrap(),
                 cdn_urls: {
                     let mut map = HashMap::new();

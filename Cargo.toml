@@ -16,6 +16,7 @@ libsignal-account-keys = { git = "https://github.com/signalapp/libsignal", tag =
 libsignal-net = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.2", optional = true }
 libsignal-net-infra = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.2", optional = true }
 libsignal-message-backup = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.2", optional = true }
+libsignal-net-grpc = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.2" }
 signal-crypto = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.2" }
 percent-encoding = "2"
 zkgroup = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.2" }
@@ -57,6 +58,10 @@ reqwest = { version = "0.13", default-features = false, features = [
 ] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 reqwest-websocket = { version = "0.6.0", features = ["json"] }
+tonic = { version = "0.14", default-features = false, features = [
+  "transport",
+  "tls-ring",
+] }
 
 tracing = { version = "0.1", features = ["log"] }
 tracing-futures = "0.2"
