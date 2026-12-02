@@ -109,4 +109,7 @@ pub mod backup {
     };
 }
 
+/// `ServiceError::Grpc` carries a `tonic::Status`; callers need the same
+/// tonic to read its code.
+pub use tonic;
 pub use zkgroup;
