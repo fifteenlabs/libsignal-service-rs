@@ -248,8 +248,8 @@ where
         // TODO: we can actually store the upload spec to be able to resume the upload later
         // if it fails or stalls (= we should at least split the API calls so clients can decide what to do)
         let attachment_upload_form = self
-            .service
-            .get_attachment_v4_upload_attributes(contents.len() as u64)
+            .identified_ws
+            .get_attachment_upload_form(contents.len() as u64)
             .instrument(tracing::trace_span!("requesting upload attributes"))
             .await?;
 
@@ -628,13 +628,22 @@ where
     async fn try_send_message(
         &mut self,
         recipient: ServiceId,
-        unidentified_access: Option<&UnidentifiedAccess>,
+        mut unidentified_access: Option<&UnidentifiedAccess>,
         content_body: &ContentBody,
         timestamp: u64,
         include_pni_signature: bool,
         online: bool,
         urgent: bool,
     ) -> SendMessageResult {
+        // The server only accepts group send tokens for sealed sender to a PNI.
+        if matches!(recipient, ServiceId::Pni(_))
+            && unidentified_access.take().is_some()
+        {
+            tracing::warn!(
+                "unidentified access given for a PNI recipient, sending unsealed"
+            );
+        }
+
         use prost::Message;
 
         let mut content = content_body.clone().into_proto();
@@ -714,7 +723,10 @@ where
                 urgent,
             };
 
-            let send = if let Some(unidentified) = &unidentified_access {
+            let send = if recipient == self.local_aci {
+                tracing::debug!("sending sync");
+                self.identified_ws.send_sync_messages(messages).await
+            } else if let Some(unidentified) = &unidentified_access {
                 tracing::debug!("sending via unidentified");
                 self.unidentified_ws
                     .send_messages_unidentified(messages, unidentified)

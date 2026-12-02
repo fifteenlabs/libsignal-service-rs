@@ -15,6 +15,7 @@ pub mod content;
 mod digeststream;
 pub mod envelope;
 pub mod groups_v2;
+pub mod grpc;
 pub mod master_key;
 pub mod messagepipe;
 pub mod models;
@@ -108,4 +109,7 @@ pub mod backup {
     };
 }
 
+/// `ServiceError::Grpc` carries a `tonic::Status`; callers need the same
+/// tonic to read its code.
+pub use tonic;
 pub use zkgroup;
