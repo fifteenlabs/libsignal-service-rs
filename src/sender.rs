@@ -434,18 +434,16 @@ where
         };
 
         if needs_sync || is_multi_device {
-            let sync_body = if sync_message {
-                Some(content_body)
-            } else {
-                // Only some ContentBody types are syncable to self,
-                // not getting a content body to sync is not an error.
-                self.create_multi_device_sent_transcript_content(
-                    Some(recipient),
-                    content_body,
-                    timestamp,
-                    Some(&result),
-                )
-            };
+            // Only data and edit messages have a sent transcript; for anything
+            // else, getting no body to sync is not an error. A sync message is
+            // addressed to our own devices, so the send above already delivered
+            // it; syncing it as well would deliver it twice.
+            let sync_body = self.create_multi_device_sent_transcript_content(
+                Some(recipient),
+                content_body,
+                timestamp,
+                Some(&result),
+            );
             if let Some(body) = sync_body {
                 debug!("sending multi-device sync message");
                 self.try_send_message(
