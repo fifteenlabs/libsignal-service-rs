@@ -939,6 +939,19 @@ impl GroupOperations {
         )
     }
 
+    /// Lift a ban, so that `banned` can be a member or an invitee again.
+    pub fn build_delete_banned_member_action(
+        &self,
+        banned: ServiceId,
+    ) -> Result<
+        proto::group_change::actions::DeleteMemberBannedAction,
+        GroupDecodingError,
+    > {
+        Ok(proto::group_change::actions::DeleteMemberBannedAction {
+            deleted_user_id: self.encrypt_service_id(banned)?,
+        })
+    }
+
     /// An empty description clears the field: the server keeps the blob, and
     /// [`decrypt_description_text`](Self::decrypt_description_text) reads an empty
     /// string back as `None`.
@@ -1821,6 +1834,9 @@ mod tests {
             delete_members_pending_profile_key: vec![ops
                 .build_remove_pending_member_action(member.into())
                 .unwrap()],
+            delete_members_banned: vec![ops
+                .build_delete_banned_member_action(member.into())
+                .unwrap()],
             modify_add_from_invite_link_access: Some(
                 ops.build_modify_invite_link_access_action(
                     AccessRequired::Administrator,
@@ -1870,6 +1886,10 @@ mod tests {
         assert!(has(&|c| matches!(
             c,
             GroupChange::DeletePendingMember(sid) if *sid == ServiceId::from(member)
+        )));
+        assert!(has(&|c| matches!(
+            c,
+            GroupChange::DeleteBannedMember(sid) if *sid == ServiceId::from(member)
         )));
         assert!(has(&|c| matches!(
             c,
