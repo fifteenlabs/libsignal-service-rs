@@ -1709,44 +1709,6 @@ mod tests {
     }
 
     #[test]
-    fn delete_banned_member_action_decrypts_to_the_change_it_encodes() {
-        use super::super::model::GroupChange;
-
-        let ops = create_group_operations();
-        let editor = Aci::parse_from_service_id_string(
-            "550e8400-e29b-41d4-a716-446655440000",
-        )
-        .expect("valid ACI");
-        let banned = ServiceId::from(
-            Aci::parse_from_service_id_string(
-                "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
-            )
-            .expect("valid ACI"),
-        );
-        let actions = proto::group_change::Actions {
-            source_user_id: ops.encrypt_aci(editor).unwrap(),
-            group_id: ops.group_secret_params.get_group_identifier().to_vec(),
-            version: 3,
-            delete_members_banned: vec![ops
-                .build_delete_banned_member_action(banned)
-                .unwrap()],
-            ..Default::default()
-        };
-        let changes = ops
-            .decrypt_group_change(proto::GroupChange {
-                actions: actions.encode_to_vec(),
-                server_signature: vec![],
-                change_epoch: 0,
-            })
-            .unwrap();
-
-        assert!(matches!(
-            changes.changes.as_slice(),
-            [GroupChange::DeleteBannedMember(id)] if *id == banned
-        ));
-    }
-
-    #[test]
     fn roundtrip_disappearing_message_timer() {
         let ops = create_group_operations();
         let mut rng = rand::rng();
@@ -1872,6 +1834,9 @@ mod tests {
             delete_members_pending_profile_key: vec![ops
                 .build_remove_pending_member_action(member.into())
                 .unwrap()],
+            delete_members_banned: vec![ops
+                .build_delete_banned_member_action(member.into())
+                .unwrap()],
             modify_add_from_invite_link_access: Some(
                 ops.build_modify_invite_link_access_action(
                     AccessRequired::Administrator,
@@ -1921,6 +1886,10 @@ mod tests {
         assert!(has(&|c| matches!(
             c,
             GroupChange::DeletePendingMember(sid) if *sid == ServiceId::from(member)
+        )));
+        assert!(has(&|c| matches!(
+            c,
+            GroupChange::DeleteBannedMember(sid) if *sid == ServiceId::from(member)
         )));
         assert!(has(&|c| matches!(
             c,
