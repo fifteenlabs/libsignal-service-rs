@@ -3,9 +3,9 @@ use std::{collections::HashMap, convert::TryInto};
 use crate::{
     configuration::Endpoint,
     groups_v2::{
-        model::{Group, GroupChanges, GroupJoinInfo},
+        model::{Group, GroupChanges, GroupJoinInfo, GroupLogEntry},
         operations::{GroupDecodingError, GroupOperations},
-        GroupInviteLink,
+        GroupInviteLink, SUPPORTED_CHANGE_EPOCH,
     },
     prelude::{PushService, ServiceError},
     proto::GroupContextV2,
@@ -272,6 +272,50 @@ impl<C: CredentialsCache> GroupsManager<C> {
         let authorization =
             self.group_authorization(csprng, master_key_bytes).await?;
         self.identified_push_service.get_group(authorization).await
+    }
+
+    /// The changes that led to `until`, oldest first, starting with the one to `from`.
+    ///
+    /// The first and last entries of the log carry the group's whole state. Pages are
+    /// read until `until` or the end of the log, so entries past `until` can be
+    /// included, and a log that stops short of it means the group isn't there yet.
+    /// [`ServiceError::Unauthorized`] when this account wasn't a member at `from`.
+    pub async fn fetch_group_log<R: Rng + CryptoRng>(
+        &mut self,
+        csprng: &mut R,
+        master_key_bytes: &[u8],
+        from: u32,
+        until: u32,
+    ) -> Result<Vec<GroupLogEntry>, ServiceError> {
+        let operations = GroupOperations::new(secret_params(master_key_bytes)?);
+        let mut entries = Vec::new();
+        let mut next = from;
+        loop {
+            let authorization =
+                self.group_authorization(csprng, master_key_bytes).await?;
+            let page = self
+                .identified_push_service
+                .get_group_log(
+                    authorization,
+                    next,
+                    next == from,
+                    SUPPORTED_CHANGE_EPOCH,
+                )
+                .await?;
+            for entry in page.changes.group_changes {
+                entries.push(operations.decrypt_group_log_entry(entry)?);
+            }
+            match page.range {
+                Some(range)
+                    if range.end < until
+                        && range.end < range.current
+                        && range.end >= next =>
+                {
+                    next = range.end + 1;
+                },
+                _ => return Ok(entries),
+            }
+        }
     }
 
     /// Create a group from its fully-encrypted initial state.

@@ -24,10 +24,11 @@ use crate::{
 
 use super::{
     model::{
-        AccessControl, BannedMember, GroupJoinInfo, GroupMemberCandidate,
-        Member, PendingMember, PromotedMember, RequestingMember,
+        AccessControl, BannedMember, GroupJoinInfo, GroupLogEntry,
+        GroupMemberCandidate, Member, PendingMember, PromotedMember,
+        RequestingMember,
     },
-    Group, GroupChange, GroupChanges,
+    Group, GroupChange, GroupChanges, SUPPORTED_CHANGE_EPOCH,
 };
 
 pub struct GroupOperations {
@@ -52,6 +53,10 @@ pub enum GroupDecodingError {
     NotAci,
     #[error("wrong service ID type: should be PNI")]
     NotPni,
+    #[error("group change not signed by the server")]
+    BadServerSignature,
+    #[error("group change made for another group")]
+    WrongGroup,
 }
 
 impl From<zkgroup::ZkGroupDeserializationFailure> for GroupDecodingError {
@@ -831,6 +836,58 @@ impl GroupOperations {
             changes: changes?,
             change_epoch,
         })
+    }
+
+    /// A change that can't be read, or is newer than [`SUPPORTED_CHANGE_EPOCH`], comes
+    /// back as `None`: applying what is known of it would leave the group wrong.
+    pub(crate) fn decrypt_group_log_entry(
+        &self,
+        entry: proto::group_changes::GroupChangeState,
+    ) -> Result<GroupLogEntry, GroupDecodingError> {
+        let change = entry
+            .group_change
+            .filter(|change| change.change_epoch <= SUPPORTED_CHANGE_EPOCH)
+            .and_then(|signed| {
+                self.decrypt_group_change(signed.clone())
+                    .inspect_err(|error| {
+                        tracing::warn!(%error, "unreadable change in a group log")
+                    })
+                    .ok()
+                    .map(|change| (change, signed))
+            });
+        let (change, signed_change) = change.unzip();
+        let state = entry
+            .group_state
+            .map(|state| self.decrypt_group(state))
+            .transpose()?;
+        Ok(GroupLogEntry {
+            change,
+            signed_change,
+            state,
+        })
+    }
+
+    /// Decrypt a change that came from another user, once it is shown to be one the
+    /// server signed, for this group.
+    pub fn decrypt_signed_group_change(
+        &self,
+        server_public_params: &ServerPublicParams,
+        change: proto::GroupChange,
+    ) -> Result<GroupChanges, GroupDecodingError> {
+        let signature = change
+            .server_signature
+            .as_slice()
+            .try_into()
+            .map_err(|_| GroupDecodingError::BadServerSignature)?;
+        server_public_params
+            .verify_signature(&change.actions, signature)
+            .map_err(|_| GroupDecodingError::BadServerSignature)?;
+        let actions =
+            proto::group_change::Actions::decode(change.actions.as_slice())?;
+        if actions.group_id != self.group_secret_params.get_group_identifier() {
+            return Err(GroupDecodingError::WrongGroup);
+        }
+        self.decrypt_group_change(change)
     }
 
     pub fn decrypt_avatar(&self, ciphertext: &[u8]) -> Option<Vec<u8>> {
@@ -1922,5 +1979,89 @@ mod tests {
         assert!(has(
             &|c| matches!(c, GroupChange::Avatar(a) if a.is_empty())
         ));
+    }
+
+    fn signed_title_change(
+        ops: &GroupOperations,
+        server: &zkgroup::ServerSecretParams,
+        epoch: u32,
+    ) -> proto::GroupChange {
+        let mut rng = rand::rng();
+        let mut change = ops
+            .encrypt_group_change(
+                Aci::from_uuid_bytes([7; 16]),
+                proto::group_change::Actions {
+                    version: 4,
+                    modify_title: Some(
+                        ops.build_modify_title_action("Renamed", &mut rng),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        change.server_signature =
+            server.sign([3; 32], &change.actions).to_vec();
+        change.change_epoch = epoch;
+        change
+    }
+
+    #[test]
+    fn only_a_change_the_server_signed_for_this_group_is_read() {
+        let ops = create_group_operations();
+        let server = zkgroup::ServerSecretParams::generate([1; 32]);
+        let params = server.get_public_params();
+        let signed = signed_title_change(&ops, &server, 0);
+
+        let read = ops
+            .decrypt_signed_group_change(&params, signed.clone())
+            .unwrap();
+        assert_eq!(read.version, 4);
+
+        let unsigned = proto::GroupChange {
+            server_signature: vec![],
+            ..signed.clone()
+        };
+        let other_server = zkgroup::ServerSecretParams::generate([2; 32]);
+        let forged = signed_title_change(&ops, &other_server, 0);
+        for change in [unsigned, forged] {
+            assert!(matches!(
+                ops.decrypt_signed_group_change(&params, change),
+                Err(GroupDecodingError::BadServerSignature)
+            ));
+        }
+
+        let other_group =
+            GroupOperations::new(GroupSecretParams::derive_from_master_key(
+                GroupMasterKey::new([9; 32]),
+            ));
+        assert!(matches!(
+            other_group.decrypt_signed_group_change(&params, signed),
+            Err(GroupDecodingError::WrongGroup)
+        ));
+    }
+
+    #[test]
+    fn a_log_entry_keeps_only_a_change_that_can_be_applied_in_full() {
+        let ops = create_group_operations();
+        let server = zkgroup::ServerSecretParams::generate([1; 32]);
+        let entry = |epoch| {
+            ops.decrypt_group_log_entry(
+                proto::group_changes::GroupChangeState {
+                    group_change: Some(signed_title_change(
+                        &ops, &server, epoch,
+                    )),
+                    group_state: Some(proto::Group {
+                        version: 4,
+                        ..Default::default()
+                    }),
+                },
+            )
+            .unwrap()
+        };
+        let readable = entry(SUPPORTED_CHANGE_EPOCH);
+        assert!(readable.change.is_some() && readable.signed_change.is_some());
+        let newer = entry(SUPPORTED_CHANGE_EPOCH + 1);
+        assert!(newer.change.is_none() && newer.signed_change.is_none());
+        assert_eq!(newer.version(), Some(4));
     }
 }
