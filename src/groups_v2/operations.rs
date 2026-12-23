@@ -939,6 +939,19 @@ impl GroupOperations {
         )
     }
 
+    /// Lift a ban, so that `banned` can be a member or an invitee again.
+    pub fn build_delete_banned_member_action(
+        &self,
+        banned: ServiceId,
+    ) -> Result<
+        proto::group_change::actions::DeleteMemberBannedAction,
+        GroupDecodingError,
+    > {
+        Ok(proto::group_change::actions::DeleteMemberBannedAction {
+            deleted_user_id: self.encrypt_service_id(banned)?,
+        })
+    }
+
     /// An empty description clears the field: the server keeps the blob, and
     /// [`decrypt_description_text`](Self::decrypt_description_text) reads an empty
     /// string back as `None`.
@@ -1693,6 +1706,44 @@ mod tests {
             c,
             GroupChange::ModifyMemberRole { aci, role: Role::Administrator } if *aci == promoted
         )));
+    }
+
+    #[test]
+    fn delete_banned_member_action_decrypts_to_the_change_it_encodes() {
+        use super::super::model::GroupChange;
+
+        let ops = create_group_operations();
+        let editor = Aci::parse_from_service_id_string(
+            "550e8400-e29b-41d4-a716-446655440000",
+        )
+        .expect("valid ACI");
+        let banned = ServiceId::from(
+            Aci::parse_from_service_id_string(
+                "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+            )
+            .expect("valid ACI"),
+        );
+        let actions = proto::group_change::Actions {
+            source_user_id: ops.encrypt_aci(editor).unwrap(),
+            group_id: ops.group_secret_params.get_group_identifier().to_vec(),
+            version: 3,
+            delete_members_banned: vec![ops
+                .build_delete_banned_member_action(banned)
+                .unwrap()],
+            ..Default::default()
+        };
+        let changes = ops
+            .decrypt_group_change(proto::GroupChange {
+                actions: actions.encode_to_vec(),
+                server_signature: vec![],
+                change_epoch: 0,
+            })
+            .unwrap();
+
+        assert!(matches!(
+            changes.changes.as_slice(),
+            [GroupChange::DeleteBannedMember(id)] if *id == banned
+        ));
     }
 
     #[test]
