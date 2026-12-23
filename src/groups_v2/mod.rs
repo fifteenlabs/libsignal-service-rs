@@ -11,8 +11,8 @@ pub use manager::{
     InMemoryCredentialsCache,
 };
 pub use model::{
-    AccessControl, AccessRequired, Group, GroupChange, GroupChanges,
-    GroupJoinInfo, GroupMemberCandidate, Member, PendingMember,
+    AccessControl, AccessRequired, BannedMember, Group, GroupChange,
+    GroupChanges, GroupJoinInfo, GroupMemberCandidate, Member, PendingMember,
     RequestingMember, Role, Timer,
 };
 pub use operations::{GroupDecodingError, GroupOperations};
