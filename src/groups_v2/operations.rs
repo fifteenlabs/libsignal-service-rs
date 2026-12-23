@@ -25,8 +25,8 @@ use crate::{
 use super::{
     model::{
         AccessControl, BannedMember, GroupJoinInfo, GroupLogEntry,
-        GroupMemberCandidate, Member, PendingMember, PromotedMember,
-        RequestingMember,
+        GroupMemberCandidate, LoggedChange, Member, PendingMember,
+        PromotedMember, RequestingMember,
     },
     Group, GroupChange, GroupChanges, SUPPORTED_CHANGE_EPOCH,
 };
@@ -848,23 +848,19 @@ impl GroupOperations {
             .group_change
             .filter(|change| change.change_epoch <= SUPPORTED_CHANGE_EPOCH)
             .and_then(|signed| {
-                self.decrypt_group_change(signed.clone())
+                let changes = self
+                    .decrypt_group_change(signed.clone())
                     .inspect_err(|error| {
                         tracing::warn!(%error, "unreadable change in a group log")
                     })
-                    .ok()
-                    .map(|change| (change, signed))
+                    .ok()?;
+                Some(LoggedChange { changes, signed })
             });
-        let (change, signed_change) = change.unzip();
         let state = entry
             .group_state
             .map(|state| self.decrypt_group(state))
             .transpose()?;
-        Ok(GroupLogEntry {
-            change,
-            signed_change,
-            state,
-        })
+        Ok(GroupLogEntry { change, state })
     }
 
     /// Decrypt a change that came from another user, once it is shown to be one the
@@ -2059,9 +2055,9 @@ mod tests {
             .unwrap()
         };
         let readable = entry(SUPPORTED_CHANGE_EPOCH);
-        assert!(readable.change.is_some() && readable.signed_change.is_some());
+        assert_eq!(readable.change.unwrap().changes.version, 4);
         let newer = entry(SUPPORTED_CHANGE_EPOCH + 1);
-        assert!(newer.change.is_none() && newer.signed_change.is_none());
+        assert!(newer.change.is_none());
         assert_eq!(newer.version(), Some(4));
     }
 }

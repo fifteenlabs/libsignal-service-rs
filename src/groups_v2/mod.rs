@@ -12,8 +12,8 @@ pub use manager::{
 };
 pub use model::{
     AccessControl, AccessRequired, BannedMember, Group, GroupChange,
-    GroupChanges, GroupJoinInfo, GroupLogEntry, GroupMemberCandidate, Member,
-    PendingMember, RequestingMember, Role, Timer,
+    GroupChanges, GroupJoinInfo, GroupLogEntry, GroupMemberCandidate,
+    LoggedChange, Member, PendingMember, RequestingMember, Role, Timer,
 };
 pub use operations::{GroupDecodingError, GroupOperations};
 
@@ -33,12 +33,9 @@ pub const SUPPORTED_CHANGE_EPOCH: u32 = 7;
 pub fn decrypt_group_context_changes(
     group_context: &GroupContextV2,
 ) -> Result<Option<GroupChanges>, GroupDecodingError> {
-    Ok(match encrypted_change(group_context)? {
-        Some((operations, change)) => {
-            Some(operations.decrypt_group_change(change)?)
-        },
-        None => None,
-    })
+    encrypted_change(group_context)?
+        .map(|(operations, change)| operations.decrypt_group_change(change))
+        .transpose()
 }
 
 /// [`decrypt_group_context_changes`], for a context another user sent: anything but a
@@ -48,13 +45,11 @@ pub fn decrypt_signed_group_context_changes(
     server_public_params: &ServerPublicParams,
     group_context: &GroupContextV2,
 ) -> Result<Option<GroupChanges>, GroupDecodingError> {
-    Ok(match encrypted_change(group_context)? {
-        Some((operations, change)) => Some(
-            operations
-                .decrypt_signed_group_change(server_public_params, change)?,
-        ),
-        None => None,
-    })
+    encrypted_change(group_context)?
+        .map(|(operations, change)| {
+            operations.decrypt_signed_group_change(server_public_params, change)
+        })
+        .transpose()
 }
 
 fn encrypted_change(

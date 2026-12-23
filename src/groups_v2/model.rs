@@ -189,11 +189,17 @@ pub struct GroupChanges {
 #[derive(Debug, Clone)]
 pub struct GroupLogEntry {
     /// `None` when the server sent no change, or one this library can't read in full.
-    pub change: Option<GroupChanges>,
-    /// `change` as the server signed it, to store or show like one a member sent.
-    pub signed_change: Option<crate::proto::GroupChange>,
+    pub change: Option<LoggedChange>,
     /// The group right after the change, on the entries the server adds it to.
     pub state: Option<Group>,
+}
+
+/// A change from a group's log.
+#[derive(Debug, Clone)]
+pub struct LoggedChange {
+    pub changes: GroupChanges,
+    /// `changes` as the server signed them, to store or show like a change a member sent.
+    pub signed: crate::proto::GroupChange,
 }
 
 impl GroupLogEntry {
@@ -201,7 +207,7 @@ impl GroupLogEntry {
     pub fn version(&self) -> Option<u32> {
         self.change
             .as_ref()
-            .map(|change| change.version)
+            .map(|change| change.changes.version)
             .or_else(|| self.state.as_ref().map(|state| state.version))
     }
 }
