@@ -939,6 +939,22 @@ impl GroupOperations {
         )
     }
 
+    /// Ban someone, so that they can't come back through the group link.
+    pub fn build_add_banned_member_action(
+        &self,
+        banned: ServiceId,
+    ) -> Result<
+        proto::group_change::actions::AddMemberBannedAction,
+        GroupDecodingError,
+    > {
+        Ok(proto::group_change::actions::AddMemberBannedAction {
+            added: Some(proto::MemberBanned {
+                user_id: self.encrypt_service_id(banned)?,
+                timestamp: 0, // Server sets
+            }),
+        })
+    }
+
     /// Lift a ban, so that `banned` can be a member or an invitee again.
     pub fn build_delete_banned_member_action(
         &self,
@@ -1834,6 +1850,9 @@ mod tests {
             delete_members_pending_profile_key: vec![ops
                 .build_remove_pending_member_action(member.into())
                 .unwrap()],
+            add_members_banned: vec![ops
+                .build_add_banned_member_action(member.into())
+                .unwrap()],
             delete_members_banned: vec![ops
                 .build_delete_banned_member_action(member.into())
                 .unwrap()],
@@ -1886,6 +1905,10 @@ mod tests {
         assert!(has(&|c| matches!(
             c,
             GroupChange::DeletePendingMember(sid) if *sid == ServiceId::from(member)
+        )));
+        assert!(has(&|c| matches!(
+            c,
+            GroupChange::AddBannedMember(b) if b.user_id == ServiceId::from(member)
         )));
         assert!(has(&|c| matches!(
             c,
