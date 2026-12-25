@@ -3,9 +3,9 @@ use std::{collections::HashMap, convert::TryInto};
 use crate::{
     configuration::Endpoint,
     groups_v2::{
-        model::{Group, GroupChanges, GroupJoinInfo},
+        model::{Group, GroupChanges, GroupJoinInfo, GroupLogEntry},
         operations::{GroupDecodingError, GroupOperations},
-        GroupInviteLink,
+        GroupInviteLink, SUPPORTED_CHANGE_EPOCH,
     },
     prelude::{PushService, ServiceError},
     proto::GroupContextV2,
@@ -274,6 +274,55 @@ impl<C: CredentialsCache> GroupsManager<C> {
         self.identified_push_service.get_group(authorization).await
     }
 
+    /// The changes that led to `until`, oldest first, starting with the one to `from`.
+    ///
+    /// The first and last entries of the log carry the group's whole state. A result
+    /// that stops short of `until` means that the group isn't there yet.
+    /// [`ServiceError::Unauthorized`] when this account wasn't a member at `from`.
+    pub async fn fetch_group_log<R: Rng + CryptoRng>(
+        &mut self,
+        csprng: &mut R,
+        master_key_bytes: &[u8],
+        from: u32,
+        until: u32,
+    ) -> Result<Vec<GroupLogEntry>, ServiceError> {
+        let group_secret_params = secret_params(master_key_bytes)?;
+        let operations = GroupOperations::new(group_secret_params);
+        let authorization = self
+            .get_authorization_for_today(csprng, group_secret_params)
+            .await?;
+        let mut entries = Vec::new();
+        let mut next = from;
+        loop {
+            let page = self
+                .identified_push_service
+                .get_group_log(
+                    authorization.clone(),
+                    next,
+                    next == from,
+                    SUPPORTED_CHANGE_EPOCH,
+                )
+                .await?;
+            for entry in page.changes.group_changes {
+                // The page runs on past `until`; its entries needn't be decrypted.
+                if log_entry_version(&entry).is_some_and(|v| v > until) {
+                    return Ok(entries);
+                }
+                entries.push(operations.decrypt_group_log_entry(entry)?);
+            }
+            match page.range {
+                Some(range)
+                    if range.end < until
+                        && range.end < range.current
+                        && range.end >= next =>
+                {
+                    next = range.end + 1;
+                },
+                _ => return Ok(entries),
+            }
+        }
+    }
+
     /// Create a group from its fully-encrypted initial state.
     ///
     /// The caller derives the master key and builds the `Group` with
@@ -431,6 +480,22 @@ fn secret_params(
             .map_err(|_| ServiceError::GroupsV2Error)?,
     );
     Ok(GroupSecretParams::derive_from_master_key(master_key))
+}
+
+/// The version an entry leads to, which the server sends in the clear.
+fn log_entry_version(
+    entry: &crate::proto::group_changes::GroupChangeState,
+) -> Option<u32> {
+    use prost::Message;
+    match (&entry.group_state, &entry.group_change) {
+        (Some(state), _) => Some(state.version),
+        (None, Some(change)) => crate::proto::group_change::Actions::decode(
+            change.actions.as_slice(),
+        )
+        .ok()
+        .map(|actions| actions.version),
+        (None, None) => None,
+    }
 }
 
 pub fn decrypt_group(

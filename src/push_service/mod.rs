@@ -10,7 +10,7 @@ use crate::{
 
 use libsignal_core::DeviceId;
 use protobuf::{ProtobufRequestBuilderExt, ProtobufResponseExt};
-use reqwest::{Method, RequestBuilder};
+use reqwest::{Method, RequestBuilder, StatusCode};
 use reqwest_websocket::Upgrade;
 use serde::{Deserialize, Serialize};
 use tracing::{debug_span, Instrument};
@@ -52,6 +52,35 @@ fn map_ws_handshake_error(e: reqwest_websocket::Error) -> ServiceError {
         }
     }
     ServiceError::WsError(Box::new(e))
+}
+
+/// One answer from the group log endpoint; `range` is set when there can be more.
+#[derive(Debug)]
+pub(crate) struct GroupLogPage {
+    pub changes: crate::proto::GroupChanges,
+    pub range: Option<GroupLogRange>,
+}
+
+/// The versions a partial group log covers, from its `Content-Range` header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GroupLogRange {
+    /// The last version on this page.
+    pub end: u32,
+    /// The version the group is at.
+    pub current: u32,
+}
+
+impl GroupLogRange {
+    /// `versions 5-68/90`
+    fn parse(header: &str) -> Option<Self> {
+        let (versions, current) =
+            header.trim().strip_prefix("versions")?.split_once('/')?;
+        let (_start, end) = versions.split_once('-')?;
+        Some(Self {
+            end: end.trim().parse().ok()?,
+            current: current.trim().parse().ok()?,
+        })
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -240,6 +269,53 @@ impl PushService {
         .await?
         .protobuf()
         .await
+    }
+
+    /// One page of a group's change log, starting with the change to `from`.
+    ///
+    /// The first entry carries the group's state when `include_first_state` is set,
+    /// and the last one always does. The server also adds the state to any change
+    /// newer than `max_change_epoch`, which the caller couldn't apply. The server
+    /// answers 403 when this account wasn't a member at `from`.
+    pub(crate) async fn get_group_log(
+        &mut self,
+        credentials: HttpAuth,
+        from: u32,
+        include_first_state: bool,
+        max_change_epoch: u32,
+    ) -> Result<GroupLogPage, ServiceError> {
+        let response = self
+            .request(
+                Method::GET,
+                Endpoint::storage(format!(
+                    "/v2/groups/logs/{from}?includeFirstState={include_first_state}&includeLastState=true&maxSupportedChangeEpoch={max_change_epoch}"
+                )),
+                HttpAuthOverride::Identified(credentials),
+            )?
+            // Required by the server; 0 means that we hold no endorsements.
+            .header("Cached-Send-Endorsements", "0")
+            .send()
+            .await?;
+        // The baseline mapping doesn't know 206, which marks a page with more to come.
+        if response.status() != StatusCode::PARTIAL_CONTENT {
+            return Ok(GroupLogPage {
+                changes: response
+                    .service_error_for_status()
+                    .await?
+                    .protobuf()
+                    .await?,
+                range: None,
+            });
+        }
+        let range = SignalServiceResponse::header(&response, "content-range")
+            .and_then(GroupLogRange::parse)
+            .ok_or(ServiceError::InvalidFrame {
+                reason: "partial group log without a readable range",
+            })?;
+        Ok(GroupLogPage {
+            changes: response.protobuf().await?,
+            range: Some(range),
+        })
     }
 
     /// Create a group.
@@ -454,5 +530,24 @@ mod tests {
     fn serde_json_form_empty_vec() {
         // If we're trying to send and empty payload, serde_json must be able to make a Vec out of it
         assert!(serde_json::to_vec(b"").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod group_log_tests {
+    use super::GroupLogRange;
+
+    #[test]
+    fn the_range_of_a_partial_group_log_is_read() {
+        assert_eq!(
+            GroupLogRange::parse("versions 5-68/90"),
+            Some(GroupLogRange {
+                end: 68,
+                current: 90
+            })
+        );
+        for header in ["", "bytes 5-68/90", "versions 5-68", "versions 5/90"] {
+            assert_eq!(GroupLogRange::parse(header), None, "{header}");
+        }
     }
 }

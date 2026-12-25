@@ -184,6 +184,34 @@ pub struct GroupChanges {
     pub change_epoch: u32,
 }
 
+/// One step of a group's change log, from
+/// [`GroupsManager::fetch_group_log`](super::GroupsManager::fetch_group_log).
+#[derive(Debug, Clone)]
+pub struct GroupLogEntry {
+    /// `None` when the server sent no change, or one this library can't read in full.
+    pub change: Option<LoggedChange>,
+    /// The group right after the change, on the entries the server adds it to.
+    pub state: Option<Group>,
+}
+
+/// A change from a group's log.
+#[derive(Debug, Clone)]
+pub struct LoggedChange {
+    pub changes: GroupChanges,
+    /// `changes` as the server signed them, to store or show like a change a member sent.
+    pub signed: crate::proto::GroupChange,
+}
+
+impl GroupLogEntry {
+    /// The group version this entry leads to.
+    pub fn version(&self) -> Option<u32> {
+        self.change
+            .as_ref()
+            .map(|change| change.changes.version)
+            .or_else(|| self.state.as_ref().map(|state| state.version))
+    }
+}
+
 #[derive(derive_more::Debug, Clone)]
 pub enum GroupChange {
     NewMember(Member),

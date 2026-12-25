@@ -12,13 +12,20 @@ pub use manager::{
 };
 pub use model::{
     AccessControl, AccessRequired, BannedMember, Group, GroupChange,
-    GroupChanges, GroupJoinInfo, GroupMemberCandidate, Member, PendingMember,
-    RequestingMember, Role, Timer,
+    GroupChanges, GroupJoinInfo, GroupLogEntry, GroupMemberCandidate,
+    LoggedChange, Member, PendingMember, RequestingMember, Role, Timer,
 };
 pub use operations::{GroupDecodingError, GroupOperations};
 
 use crate::proto::GroupContextV2;
-use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
+use zkgroup::{
+    groups::{GroupMasterKey, GroupSecretParams},
+    ServerPublicParams,
+};
+
+/// The newest kind of group change this library reads in full. Signal raises the epoch
+/// when it adds a kind of change that older clients can't apply.
+pub const SUPPORTED_CHANGE_EPOCH: u32 = 7;
 
 /// Decrypt the `groupChange` field of a `GroupContextV2` using only the
 /// master key embedded in the context — no server credentials required.
@@ -26,6 +33,31 @@ use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
 pub fn decrypt_group_context_changes(
     group_context: &GroupContextV2,
 ) -> Result<Option<GroupChanges>, GroupDecodingError> {
+    encrypted_change(group_context)?
+        .map(|(operations, change)| operations.decrypt_group_change(change))
+        .transpose()
+}
+
+/// [`decrypt_group_context_changes`], for a context another user sent: anything but a
+/// change the server signed for this very group is
+/// [`GroupDecodingError::BadServerSignature`] or [`GroupDecodingError::WrongGroup`].
+pub fn decrypt_signed_group_context_changes(
+    server_public_params: &ServerPublicParams,
+    group_context: &GroupContextV2,
+) -> Result<Option<GroupChanges>, GroupDecodingError> {
+    encrypted_change(group_context)?
+        .map(|(operations, change)| {
+            operations.decrypt_signed_group_change(server_public_params, change)
+        })
+        .transpose()
+}
+
+fn encrypted_change(
+    group_context: &GroupContextV2,
+) -> Result<
+    Option<(GroupOperations, crate::proto::GroupChange)>,
+    GroupDecodingError,
+> {
     let (master_key_bytes, group_change_bytes) = match (
         group_context.master_key.as_ref(),
         group_context.group_change.as_ref(),
@@ -41,7 +73,5 @@ pub fn decrypt_group_context_changes(
         GroupSecretParams::derive_from_master_key(GroupMasterKey::new(key));
     let encrypted =
         prost::Message::decode(bytes::Bytes::from(group_change_bytes.clone()))?;
-    GroupOperations::new(secret_params)
-        .decrypt_group_change(encrypted)
-        .map(Some)
+    Ok(Some((GroupOperations::new(secret_params), encrypted)))
 }
