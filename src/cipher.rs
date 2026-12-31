@@ -54,6 +54,22 @@ impl OutgoingContent<'_> {
             },
         }
     }
+
+    /// Whether the record's active session is fit for sending this. A record can
+    /// lack one and still hold archived sessions that decrypt.
+    pub(crate) fn can_send_with(&self, session_record: &SessionRecord) -> bool {
+        match self {
+            OutgoingContent::Encrypted(_) => session_record
+                .has_usable_sender_chain(
+                    SystemTime::now(),
+                    SessionUsabilityRequirements::NotStale,
+                )
+                .unwrap_or(false),
+            OutgoingContent::Plaintext(_) => {
+                session_record.remote_registration_id().is_ok()
+            },
+        }
+    }
 }
 
 /// Decrypts incoming messages and encrypts outgoing messages.
@@ -645,12 +661,19 @@ where
             ))
         })?;
 
+        if !content.can_send_with(&session_record) {
+            Err(SignalProtocolError::SessionNotFound(SessionNotFound::new(
+                address.clone(),
+                "encrypt",
+            )))?;
+        }
+
         // A `PlaintextContent` envelope is not encrypted, so it deliberately
-        // skips every step below that touches the session: the sender chain
-        // usability check, the padding (a `PlaintextContent` carries its own
-        // boundary byte) and the ratchet itself.  Only the remote registration
-        // id is read from the session, because the server matches it against
-        // the destination device before accepting the message.
+        // skips every step below that touches the session: the padding (a
+        // `PlaintextContent` carries its own boundary byte) and the ratchet
+        // itself.  Only the remote registration id is read from the session,
+        // because the server matches it against the destination device before
+        // accepting the message.
         //
         // This is what makes a 1:1 decryption error message deliverable: the
         // session it complains about is exactly the one that cannot be used.
@@ -667,13 +690,6 @@ where
             },
             OutgoingContent::Encrypted(content) => content,
         };
-
-        if !can_encrypt_with(&session_record) {
-            Err(SignalProtocolError::SessionNotFound(SessionNotFound::new(
-                address.clone(),
-                "encrypt",
-            )))?;
-        }
 
         let padded_content =
             add_padding(session_record.session_version()?, content)?;
@@ -731,17 +747,6 @@ where
             })
         }
     }
-}
-
-/// Whether the record holds an active session that is fit for sending. A record
-/// can lack one and still hold archived sessions that decrypt.
-pub(crate) fn can_encrypt_with(session_record: &SessionRecord) -> bool {
-    session_record
-        .has_usable_sender_chain(
-            SystemTime::now(),
-            SessionUsabilityRequirements::NotStale,
-        )
-        .unwrap_or(false)
 }
 
 struct Plaintext {
@@ -1047,7 +1052,7 @@ mod tests {
     use super::*;
     use crate::{
         content::ContentBody,
-        proto::{content, envelope::Type, DataMessage},
+        proto::{envelope::Type, DataMessage},
     };
 
     type Result<T, E = SignalProtocolError> = std::result::Result<T, E>;
@@ -1232,8 +1237,6 @@ mod tests {
 
     struct Peer {
         service_id: ServiceId,
-        address: ProtocolAddress,
-        store: SharedStore,
         cipher: ServiceCipher<SharedStore>,
         next_pre_key_id: u32,
     }
@@ -1253,8 +1256,6 @@ mod tests {
             )));
             Self {
                 service_id,
-                address: address.clone(),
-                store: store.clone(),
                 cipher: ServiceCipher::new(
                     store,
                     vec![],
@@ -1270,7 +1271,12 @@ mod tests {
             let id = self.next_pre_key_id;
             self.next_pre_key_id += 1;
 
-            let identity = self.store.get_identity_key_pair().await.unwrap();
+            let identity = self
+                .cipher
+                .protocol_store
+                .get_identity_key_pair()
+                .await
+                .unwrap();
             let pre_key = KeyPair::generate(&mut rng);
             let signed_pre_key = KeyPair::generate(&mut rng);
             let signed_pre_key_signature = identity
@@ -1288,7 +1294,11 @@ mod tests {
             .unwrap();
 
             let bundle = PreKeyBundle::new(
-                self.store.get_local_registration_id().await.unwrap(),
+                self.cipher
+                    .protocol_store
+                    .get_local_registration_id()
+                    .await
+                    .unwrap(),
                 *DEFAULT_DEVICE_ID,
                 Some((id.into(), pre_key.public_key)),
                 id.into(),
@@ -1301,14 +1311,16 @@ mod tests {
             )
             .unwrap();
 
-            self.store
+            self.cipher
+                .protocol_store
                 .save_pre_key(
                     id.into(),
                     &PreKeyRecord::new(id.into(), &pre_key),
                 )
                 .await
                 .unwrap();
-            self.store
+            self.cipher
+                .protocol_store
                 .save_signed_pre_key(
                     id.into(),
                     &SignedPreKeyRecord::new(
@@ -1320,7 +1332,8 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            self.store
+            self.cipher
+                .protocol_store
                 .save_kyber_pre_key(id.into(), &kyber_pre_key)
                 .await
                 .unwrap();
@@ -1330,10 +1343,10 @@ mod tests {
         async fn start_session(&mut self, with: &mut Peer) {
             let bundle = with.pre_key_bundle().await;
             process_prekey_bundle(
-                &with.address,
-                &self.address,
-                &mut self.store.clone(),
-                &mut self.store,
+                &with.cipher.local_address,
+                &self.cipher.local_address,
+                &mut self.cipher.protocol_store.clone(),
+                &mut self.cipher.protocol_store,
                 &bundle,
                 SystemTime::now(),
                 &mut rng(),
@@ -1343,18 +1356,16 @@ mod tests {
         }
 
         async fn send(&mut self, to: &Peer, body: &str) -> Envelope {
-            let content = crate::proto::Content {
-                content: Some(content::Content::DataMessage(DataMessage {
-                    body: Some(body.to_string()),
-                    ..Default::default()
-                })),
+            let content = ContentBody::from(DataMessage {
+                body: Some(body.to_string()),
                 ..Default::default()
-            }
+            })
+            .into_proto()
             .encode_to_vec();
             let message = self
                 .cipher
                 .encrypt(
-                    &to.address,
+                    &to.cipher.local_address,
                     None,
                     OutgoingContent::Encrypted(&content),
                     &mut rng(),
@@ -1364,7 +1375,7 @@ mod tests {
             Envelope {
                 r#type: Some(message.r#type as i32),
                 source_service_id: Some(self.service_id.service_id_string()),
-                source_device_id: Some(u8::from(*DEFAULT_DEVICE_ID).into()),
+                source_device_id: Some((*DEFAULT_DEVICE_ID).into()),
                 destination_service_id: Some(to.service_id.service_id_string()),
                 client_timestamp: Some(1),
                 server_timestamp: Some(1),
@@ -1387,8 +1398,9 @@ mod tests {
         }
 
         async fn session_with(&self, peer: &Peer) -> SessionRecord {
-            self.store
-                .load_session(&peer.address)
+            self.cipher
+                .protocol_store
+                .load_session(&peer.cipher.local_address)
                 .await
                 .unwrap()
                 .unwrap()
@@ -1452,27 +1464,30 @@ mod tests {
     async fn a_new_session_after_a_reset_keeps_the_old_one_readable() {
         let (mut sender, mut receiver) =
             peers_after_session_reset(Type::DoubleRatchet).await;
-        assert!(!can_encrypt_with(&receiver.session_with(&sender).await));
-
-        receiver.start_session(&mut sender).await;
-        assert!(can_encrypt_with(&receiver.session_with(&sender).await));
-
         let in_flight = sender.send(&receiver, "in flight").await;
         let error_message = DecryptionErrorMessage::for_original(
             in_flight.content(),
             CiphertextMessageType::Whisper,
             Timestamp::from_epoch_millis(1),
-            u8::from(*DEFAULT_DEVICE_ID).into(),
+            (*DEFAULT_DEVICE_ID).into(),
         )
-        .unwrap();
+        .unwrap()
+        .into();
+        let receipt = OutgoingContent::Plaintext(&error_message);
+        let encrypted = OutgoingContent::Encrypted(b"");
+
+        let record = receiver.session_with(&sender).await;
+        assert!(!receipt.can_send_with(&record));
+        assert!(!encrypted.can_send_with(&record));
+
+        receiver.start_session(&mut sender).await;
+        let record = receiver.session_with(&sender).await;
+        assert!(receipt.can_send_with(&record));
+        assert!(encrypted.can_send_with(&record));
+
         let receipt = receiver
             .cipher
-            .encrypt(
-                &sender.address,
-                None,
-                OutgoingContent::Plaintext(&error_message.into()),
-                &mut rng(),
-            )
+            .encrypt(&sender.cipher.local_address, None, receipt, &mut rng())
             .await
             .unwrap();
         assert_eq!(receipt.destination_registration_id, 1);

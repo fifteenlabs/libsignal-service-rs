@@ -15,10 +15,7 @@ use uuid::Uuid;
 use zkgroup::GROUP_IDENTIFIER_LEN;
 
 use crate::{
-    cipher::{
-        can_encrypt_with, get_preferred_protocol_address, OutgoingContent,
-        ServiceCipher,
-    },
+    cipher::{get_preferred_protocol_address, OutgoingContent, ServiceCipher},
     content::ContentBody,
     proto::{
         attachment_pointer::{
@@ -1040,8 +1037,8 @@ where
 
         for device_id in devices {
             trace!("sending message to device {}", device_id);
-            // `create_encrypted_message` may fail with `SessionNotFound` if the session is corrupted;
-            // see https://github.com/whisperfish/libsignal-client/commit/601454d20.
+            // `create_encrypted_message` replaces an unusable session, so `SessionNotFound` means
+            // that it could not, e.g. because the server has no pre-keys for this device.
             // If this happens, delete the session and retry.
             for _attempt in 0..2 {
                 match self
@@ -1067,11 +1064,10 @@ where
                             ),
                         ),
                     )) => {
-                        // SessionNotFound is returned on certain session corruption.
-                        // Since delete_session *creates* a session if it doesn't exist,
-                        // the NotFound error is an indicator of session corruption.
-                        // Try to delete this session, if it gets succesfully deleted, retry.  Otherwise, fail.
-                        tracing::warn!("Potential session corruption for {}, deleting session", addr);
+                        tracing::warn!(
+                            "no usable session for {}, deleting session",
+                            addr
+                        );
                         match self.protocol_store.delete_session(&addr).await {
                             Ok(()) => continue,
                             Err(error) => {
@@ -1110,7 +1106,7 @@ where
 
     /// Equivalent to `getEncryptedMessage`
     ///
-    /// When no session with the recipient exists, we need to create one.
+    /// When no usable session with the recipient exists, we need to create one.
     #[tracing::instrument(
         level = "trace",
         skip(self, unidentified_access, content),
@@ -1133,13 +1129,12 @@ where
 
         // establish a session with the recipient/device if necessary
         // no need to establish a session with ourselves (and our own current device)
-        // a new session is added to an existing record rather than replacing it,
-        // so that messages in flight on its archived sessions still decrypt
+        // the record is kept, as its archived sessions may still decrypt messages in flight
         if !self
             .protocol_store
             .load_session(&recipient_protocol_address)
             .await?
-            .is_some_and(|record| can_encrypt_with(&record))
+            .is_some_and(|record| content.can_send_with(&record))
         {
             info!(
                 "establishing new session with {}",
