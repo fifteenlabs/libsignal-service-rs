@@ -1081,6 +1081,18 @@ where
                             },
                         }
                     },
+                    Err(e) if is_linked_device_gone(device_id, &e) => {
+                        tracing::debug!(
+                            "dropping session with device {}, which no longer exists",
+                            device_id
+                        );
+                        self.protocol_store
+                            .delete_service_addr_device_session(
+                                &recipient.to_protocol_address(device_id),
+                            )
+                            .await?;
+                        break;
+                    },
                     Err(e) => return Err(e),
                 }
             }
@@ -1267,9 +1279,33 @@ where
     }
 }
 
+/// Whether the server has no pre-keys for a linked device, which only rules out
+/// that device. For the primary device, it means the account itself is gone.
+fn is_linked_device_gone(
+    device_id: DeviceId,
+    error: &MessageSenderError,
+) -> bool {
+    device_id != *DEFAULT_DEVICE_ID
+        && matches!(error, MessageSenderError::NotFound { .. })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_missing_linked_device_is_skipped() {
+        let linked = DeviceId::new(2).unwrap();
+        let not_found = MessageSenderError::NotFound {
+            service_id: ServiceId::Aci(uuid::Uuid::nil().into()),
+        };
+        assert!(is_linked_device_gone(linked, &not_found));
+        assert!(!is_linked_device_gone(*DEFAULT_DEVICE_ID, &not_found));
+        assert!(!is_linked_device_gone(
+            linked,
+            &MessageSenderError::ServiceError(ServiceError::Unauthorized)
+        ));
+    }
 
     #[test]
     fn urgent_reaches_the_wire_under_its_own_name() {
