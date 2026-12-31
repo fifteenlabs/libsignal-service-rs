@@ -15,7 +15,10 @@ use uuid::Uuid;
 use zkgroup::GROUP_IDENTIFIER_LEN;
 
 use crate::{
-    cipher::{get_preferred_protocol_address, OutgoingContent, ServiceCipher},
+    cipher::{
+        can_encrypt_with, get_preferred_protocol_address, OutgoingContent,
+        ServiceCipher,
+    },
     content::ContentBody,
     proto::{
         attachment_pointer::{
@@ -1130,11 +1133,13 @@ where
 
         // establish a session with the recipient/device if necessary
         // no need to establish a session with ourselves (and our own current device)
-        if self
+        // a new session is added to an existing record rather than replacing it,
+        // so that messages in flight on its archived sessions still decrypt
+        if !self
             .protocol_store
             .load_session(&recipient_protocol_address)
             .await?
-            .is_none()
+            .is_some_and(|record| can_encrypt_with(&record))
         {
             info!(
                 "establishing new session with {}",

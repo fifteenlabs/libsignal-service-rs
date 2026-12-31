@@ -11,7 +11,7 @@ use libsignal_protocol::{
     PlaintextContent, Pni, PreKeySignalMessage, PreKeyStore, ProtocolAddress,
     ProtocolStore, PublicKey, SealedSenderDecryptionResult, SenderCertificate,
     SenderKeyDistributionMessage, SenderKeyStore, ServiceId, SessionNotFound,
-    SessionStore, SessionUsabilityRequirements, SignalMessage,
+    SessionRecord, SessionStore, SessionUsabilityRequirements, SignalMessage,
     SignalProtocolError, SignedPreKeyStore, Timestamp,
     UnidentifiedSenderMessageContent,
 };
@@ -433,8 +433,11 @@ where
                 )
                 .await?;
 
+                // Decrypting may archive the active session, so the version has
+                // to come from the message.
+                let message = PreKeySignalMessage::try_from(&ciphertext[..])?;
                 let mut data = message_decrypt_prekey(
-                    &PreKeySignalMessage::try_from(&ciphertext[..])?,
+                    &message,
                     &sender,
                     &self.local_address,
                     &mut self.protocol_store.clone(),
@@ -447,18 +450,8 @@ where
                 .await?
                 .plaintext;
 
-                let session_record = self
-                    .protocol_store
-                    .load_session(&sender)
-                    .await?
-                    .ok_or_else(|| {
-                        SignalProtocolError::SessionNotFound(
-                            SessionNotFound::new(sender, "decrypt"),
-                        )
-                    })?;
-
                 strip_padding_version(
-                    session_record.session_version()?,
+                    message.message_version().into(),
                     &mut data,
                 )?;
                 DecryptedPayload {
@@ -502,8 +495,9 @@ where
                 )
                 .await?;
 
+                let message = SignalMessage::try_from(&ciphertext[..])?;
                 let mut data = message_decrypt_signal(
-                    &SignalMessage::try_from(&ciphertext[..])?,
+                    &message,
                     &sender,
                     &self.local_address,
                     &mut self.protocol_store.clone(),
@@ -514,18 +508,8 @@ where
                 .as_slice()
                 .to_vec();
 
-                let session_record = self
-                    .protocol_store
-                    .load_session(&sender)
-                    .await?
-                    .ok_or_else(|| {
-                        SignalProtocolError::SessionNotFound(
-                            SessionNotFound::new(sender, "decrypt"),
-                        )
-                    })?;
-
                 strip_padding_version(
-                    session_record.session_version()?,
+                    message.message_version().into(),
                     &mut data,
                 )?;
                 DecryptedPayload {
@@ -684,13 +668,7 @@ where
             OutgoingContent::Encrypted(content) => content,
         };
 
-        let record_usable = session_record
-            .has_usable_sender_chain(
-                SystemTime::now(),
-                SessionUsabilityRequirements::NotStale,
-            )
-            .unwrap_or(false);
-        if !record_usable {
+        if !can_encrypt_with(&session_record) {
             Err(SignalProtocolError::SessionNotFound(SessionNotFound::new(
                 address.clone(),
                 "encrypt",
@@ -753,6 +731,17 @@ where
             })
         }
     }
+}
+
+/// Whether the record holds an active session that is fit for sending. A record
+/// can lack one and still hold archived sessions that decrypt.
+pub(crate) fn can_encrypt_with(session_record: &SessionRecord) -> bool {
+    session_record
+        .has_usable_sender_chain(
+            SystemTime::now(),
+            SessionUsabilityRequirements::NotStale,
+        )
+        .unwrap_or(false)
 }
 
 struct Plaintext {
@@ -1040,4 +1029,456 @@ async fn sealed_sender_decrypt_with_validated_usmc(
         device_id: usmc.sender()?.sender_device_id()?,
         message,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use futures::lock::Mutex;
+    use libsignal_protocol::{
+        kem, process_prekey_bundle, DecryptionErrorMessage, Direction,
+        GenericSignedPreKey, IdentityChange, IdentityKey, IdentityKeyPair,
+        InMemSignalProtocolStore, KeyPair, KyberPreKeyId, KyberPreKeyRecord,
+        PreKeyBundle, PreKeyId, PreKeyRecord, SenderKeyRecord, SignedPreKeyId,
+        SignedPreKeyRecord,
+    };
+
+    use super::*;
+    use crate::{
+        content::ContentBody,
+        proto::{content, envelope::Type, DataMessage},
+    };
+
+    type Result<T, E = SignalProtocolError> = std::result::Result<T, E>;
+
+    /// The in-memory store copies its contents when cloned, while
+    /// `ServiceCipher` expects clones to share them.
+    #[derive(Clone)]
+    struct SharedStore(Arc<Mutex<InMemSignalProtocolStore>>);
+
+    #[async_trait::async_trait(?Send)]
+    impl IdentityKeyStore for SharedStore {
+        async fn get_identity_key_pair(&self) -> Result<IdentityKeyPair> {
+            self.0.lock().await.get_identity_key_pair().await
+        }
+
+        async fn get_local_registration_id(&self) -> Result<u32> {
+            self.0.lock().await.get_local_registration_id().await
+        }
+
+        async fn save_identity(
+            &mut self,
+            address: &ProtocolAddress,
+            identity: &IdentityKey,
+        ) -> Result<IdentityChange> {
+            self.0.lock().await.save_identity(address, identity).await
+        }
+
+        async fn is_trusted_identity(
+            &self,
+            address: &ProtocolAddress,
+            identity: &IdentityKey,
+            direction: Direction,
+        ) -> Result<bool> {
+            self.0
+                .lock()
+                .await
+                .is_trusted_identity(address, identity, direction)
+                .await
+        }
+
+        async fn get_identity(
+            &self,
+            address: &ProtocolAddress,
+        ) -> Result<Option<IdentityKey>> {
+            self.0.lock().await.get_identity(address).await
+        }
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl PreKeyStore for SharedStore {
+        async fn get_pre_key(&self, id: PreKeyId) -> Result<PreKeyRecord> {
+            self.0.lock().await.get_pre_key(id).await
+        }
+
+        async fn save_pre_key(
+            &mut self,
+            id: PreKeyId,
+            record: &PreKeyRecord,
+        ) -> Result<()> {
+            self.0.lock().await.save_pre_key(id, record).await
+        }
+
+        async fn remove_pre_key(&mut self, id: PreKeyId) -> Result<()> {
+            self.0.lock().await.remove_pre_key(id).await
+        }
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl SignedPreKeyStore for SharedStore {
+        async fn get_signed_pre_key(
+            &self,
+            id: SignedPreKeyId,
+        ) -> Result<SignedPreKeyRecord> {
+            self.0.lock().await.get_signed_pre_key(id).await
+        }
+
+        async fn save_signed_pre_key(
+            &mut self,
+            id: SignedPreKeyId,
+            record: &SignedPreKeyRecord,
+        ) -> Result<()> {
+            self.0.lock().await.save_signed_pre_key(id, record).await
+        }
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl KyberPreKeyStore for SharedStore {
+        async fn get_kyber_pre_key(
+            &self,
+            id: KyberPreKeyId,
+        ) -> Result<KyberPreKeyRecord> {
+            self.0.lock().await.get_kyber_pre_key(id).await
+        }
+
+        async fn save_kyber_pre_key(
+            &mut self,
+            id: KyberPreKeyId,
+            record: &KyberPreKeyRecord,
+        ) -> Result<()> {
+            self.0.lock().await.save_kyber_pre_key(id, record).await
+        }
+
+        async fn mark_kyber_pre_key_used(
+            &mut self,
+            id: KyberPreKeyId,
+            ec_prekey_id: SignedPreKeyId,
+            base_key: &PublicKey,
+        ) -> Result<()> {
+            self.0
+                .lock()
+                .await
+                .mark_kyber_pre_key_used(id, ec_prekey_id, base_key)
+                .await
+        }
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl SessionStore for SharedStore {
+        async fn load_session(
+            &self,
+            address: &ProtocolAddress,
+        ) -> Result<Option<SessionRecord>> {
+            self.0.lock().await.load_session(address).await
+        }
+
+        async fn store_session(
+            &mut self,
+            address: &ProtocolAddress,
+            record: &SessionRecord,
+        ) -> Result<()> {
+            self.0.lock().await.store_session(address, record).await
+        }
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl SenderKeyStore for SharedStore {
+        async fn store_sender_key(
+            &mut self,
+            sender: &ProtocolAddress,
+            distribution_id: Uuid,
+            record: &SenderKeyRecord,
+        ) -> Result<()> {
+            self.0
+                .lock()
+                .await
+                .store_sender_key(sender, distribution_id, record)
+                .await
+        }
+
+        async fn load_sender_key(
+            &mut self,
+            sender: &ProtocolAddress,
+            distribution_id: Uuid,
+        ) -> Result<Option<SenderKeyRecord>> {
+            self.0
+                .lock()
+                .await
+                .load_sender_key(sender, distribution_id)
+                .await
+        }
+    }
+
+    impl ProtocolStore for SharedStore {}
+
+    #[async_trait::async_trait(?Send)]
+    impl SessionStoreExt for SharedStore {
+        async fn get_sub_device_sessions(
+            &self,
+            _: &ServiceId,
+        ) -> Result<Vec<DeviceId>> {
+            unimplemented!()
+        }
+
+        async fn delete_session(&self, _: &ProtocolAddress) -> Result<()> {
+            unimplemented!()
+        }
+
+        async fn delete_all_sessions(&self, _: &ServiceId) -> Result<usize> {
+            unimplemented!()
+        }
+    }
+
+    struct Peer {
+        service_id: ServiceId,
+        address: ProtocolAddress,
+        store: SharedStore,
+        cipher: ServiceCipher<SharedStore>,
+        next_pre_key_id: u32,
+    }
+
+    impl Peer {
+        fn new(registration_id: u32) -> Self {
+            let service_id =
+                ServiceId::Aci(Uuid::from_u128(registration_id.into()).into());
+            let address =
+                service_id.to_protocol_address(*DEFAULT_DEVICE_ID).unwrap();
+            let store = SharedStore(Arc::new(Mutex::new(
+                InMemSignalProtocolStore::new(
+                    IdentityKeyPair::generate(&mut rng()),
+                    registration_id,
+                )
+                .unwrap(),
+            )));
+            Self {
+                service_id,
+                address: address.clone(),
+                store: store.clone(),
+                cipher: ServiceCipher::new(
+                    store,
+                    vec![],
+                    address,
+                    SessionLocks::default(),
+                ),
+                next_pre_key_id: 1,
+            }
+        }
+
+        async fn pre_key_bundle(&mut self) -> PreKeyBundle {
+            let mut rng = rng();
+            let id = self.next_pre_key_id;
+            self.next_pre_key_id += 1;
+
+            let identity = self.store.get_identity_key_pair().await.unwrap();
+            let pre_key = KeyPair::generate(&mut rng);
+            let signed_pre_key = KeyPair::generate(&mut rng);
+            let signed_pre_key_signature = identity
+                .private_key()
+                .calculate_signature(
+                    &signed_pre_key.public_key.serialize(),
+                    &mut rng,
+                )
+                .unwrap();
+            let kyber_pre_key = KyberPreKeyRecord::generate(
+                kem::KeyType::Kyber1024,
+                id.into(),
+                identity.private_key(),
+            )
+            .unwrap();
+
+            let bundle = PreKeyBundle::new(
+                self.store.get_local_registration_id().await.unwrap(),
+                *DEFAULT_DEVICE_ID,
+                Some((id.into(), pre_key.public_key)),
+                id.into(),
+                signed_pre_key.public_key,
+                signed_pre_key_signature.to_vec(),
+                id.into(),
+                kyber_pre_key.public_key().unwrap(),
+                kyber_pre_key.signature().unwrap(),
+                *identity.identity_key(),
+            )
+            .unwrap();
+
+            self.store
+                .save_pre_key(
+                    id.into(),
+                    &PreKeyRecord::new(id.into(), &pre_key),
+                )
+                .await
+                .unwrap();
+            self.store
+                .save_signed_pre_key(
+                    id.into(),
+                    &SignedPreKeyRecord::new(
+                        id.into(),
+                        Timestamp::from_epoch_millis(0),
+                        &signed_pre_key,
+                        &signed_pre_key_signature,
+                    ),
+                )
+                .await
+                .unwrap();
+            self.store
+                .save_kyber_pre_key(id.into(), &kyber_pre_key)
+                .await
+                .unwrap();
+            bundle
+        }
+
+        async fn start_session(&mut self, with: &mut Peer) {
+            let bundle = with.pre_key_bundle().await;
+            process_prekey_bundle(
+                &with.address,
+                &self.address,
+                &mut self.store.clone(),
+                &mut self.store,
+                &bundle,
+                SystemTime::now(),
+                &mut rng(),
+            )
+            .await
+            .unwrap();
+        }
+
+        async fn send(&mut self, to: &Peer, body: &str) -> Envelope {
+            let content = crate::proto::Content {
+                content: Some(content::Content::DataMessage(DataMessage {
+                    body: Some(body.to_string()),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let message = self
+                .cipher
+                .encrypt(
+                    &to.address,
+                    None,
+                    OutgoingContent::Encrypted(&content),
+                    &mut rng(),
+                )
+                .await
+                .unwrap();
+            Envelope {
+                r#type: Some(message.r#type as i32),
+                source_service_id: Some(self.service_id.service_id_string()),
+                source_device_id: Some(u8::from(*DEFAULT_DEVICE_ID).into()),
+                destination_service_id: Some(to.service_id.service_id_string()),
+                client_timestamp: Some(1),
+                server_timestamp: Some(1),
+                content: Some(BASE64_RELAXED.decode(message.content).unwrap()),
+                ..Default::default()
+            }
+        }
+
+        async fn receive(&mut self, envelope: &Envelope) -> String {
+            let content = self
+                .cipher
+                .open_envelope(envelope, None, &mut rng())
+                .await
+                .expect("message decrypts")
+                .expect("message has content");
+            match content.body {
+                ContentBody::DataMessage(message) => message.body.unwrap(),
+                other => panic!("unexpected content: {other}"),
+            }
+        }
+
+        async fn session_with(&self, peer: &Peer) -> SessionRecord {
+            self.store
+                .load_session(&peer.address)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    }
+
+    /// Two peers stuck on different sessions, until the receiver's own session
+    /// gets archived by libsignal. Every message must arrive along the way.
+    async fn peers_after_session_reset(envelope_type: Type) -> (Peer, Peer) {
+        let mut sender = Peer::new(1);
+        let mut receiver = Peer::new(2);
+
+        sender.start_session(&mut receiver).await;
+        let first = sender.send(&receiver, "first").await;
+        assert_eq!(receiver.receive(&first).await, "first");
+        if envelope_type == Type::DoubleRatchet {
+            let reply = receiver.send(&sender, "reply").await;
+            assert_eq!(sender.receive(&reply).await, "reply");
+        }
+        receiver.start_session(&mut sender).await;
+
+        for round in 0..10 {
+            receiver.send(&sender, "never delivered").await;
+
+            let body = format!("message {round}");
+            let envelope = sender.send(&receiver, &body).await;
+            assert_eq!(envelope.r#type(), envelope_type);
+            assert_eq!(receiver.receive(&envelope).await, body);
+
+            if receiver
+                .session_with(&sender)
+                .await
+                .session_version()
+                .is_err()
+            {
+                return (sender, receiver);
+            }
+        }
+        panic!("the session was never reset");
+    }
+
+    async fn delivers_across_session_reset(envelope_type: Type) {
+        let (mut sender, mut receiver) =
+            peers_after_session_reset(envelope_type).await;
+
+        let after = sender.send(&receiver, "after the reset").await;
+        assert_eq!(receiver.receive(&after).await, "after the reset");
+    }
+
+    #[tokio::test]
+    async fn prekey_messages_survive_a_session_reset() {
+        delivers_across_session_reset(Type::PrekeyMessage).await;
+    }
+
+    #[tokio::test]
+    async fn double_ratchet_messages_survive_a_session_reset() {
+        delivers_across_session_reset(Type::DoubleRatchet).await;
+    }
+
+    #[tokio::test]
+    async fn a_new_session_after_a_reset_keeps_the_old_one_readable() {
+        let (mut sender, mut receiver) =
+            peers_after_session_reset(Type::DoubleRatchet).await;
+        assert!(!can_encrypt_with(&receiver.session_with(&sender).await));
+
+        receiver.start_session(&mut sender).await;
+        assert!(can_encrypt_with(&receiver.session_with(&sender).await));
+
+        let in_flight = sender.send(&receiver, "in flight").await;
+        let error_message = DecryptionErrorMessage::for_original(
+            in_flight.content(),
+            CiphertextMessageType::Whisper,
+            Timestamp::from_epoch_millis(1),
+            u8::from(*DEFAULT_DEVICE_ID).into(),
+        )
+        .unwrap();
+        let receipt = receiver
+            .cipher
+            .encrypt(
+                &sender.address,
+                None,
+                OutgoingContent::Plaintext(&error_message.into()),
+                &mut rng(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipt.destination_registration_id, 1);
+
+        assert_eq!(receiver.receive(&in_flight).await, "in flight");
+        let reply = receiver.send(&sender, "reply").await;
+        assert_eq!(sender.receive(&reply).await, "reply");
+    }
 }
