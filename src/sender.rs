@@ -1037,8 +1037,8 @@ where
 
         for device_id in devices {
             trace!("sending message to device {}", device_id);
-            // `create_encrypted_message` may fail with `SessionNotFound` if the session is corrupted;
-            // see https://github.com/whisperfish/libsignal-client/commit/601454d20.
+            // `create_encrypted_message` replaces an unusable session, so `SessionNotFound` means
+            // that it could not, e.g. because the server has no pre-keys for this device.
             // If this happens, delete the session and retry.
             for _attempt in 0..2 {
                 match self
@@ -1064,11 +1064,10 @@ where
                             ),
                         ),
                     )) => {
-                        // SessionNotFound is returned on certain session corruption.
-                        // Since delete_session *creates* a session if it doesn't exist,
-                        // the NotFound error is an indicator of session corruption.
-                        // Try to delete this session, if it gets succesfully deleted, retry.  Otherwise, fail.
-                        tracing::warn!("Potential session corruption for {}, deleting session", addr);
+                        tracing::warn!(
+                            "no usable session for {}, deleting session",
+                            addr
+                        );
                         match self.protocol_store.delete_session(&addr).await {
                             Ok(()) => continue,
                             Err(error) => {
@@ -1081,6 +1080,18 @@ where
                                 );
                             },
                         }
+                    },
+                    Err(e) if is_linked_device_gone(device_id, &e) => {
+                        tracing::debug!(
+                            "dropping session with device {}, which no longer exists",
+                            device_id
+                        );
+                        self.protocol_store
+                            .delete_service_addr_device_session(
+                                &recipient.to_protocol_address(device_id),
+                            )
+                            .await?;
+                        break;
                     },
                     Err(e) => return Err(e),
                 }
@@ -1107,7 +1118,7 @@ where
 
     /// Equivalent to `getEncryptedMessage`
     ///
-    /// When no session with the recipient exists, we need to create one.
+    /// When no usable session with the recipient exists, we need to create one.
     #[tracing::instrument(
         level = "trace",
         skip(self, unidentified_access, content),
@@ -1130,11 +1141,12 @@ where
 
         // establish a session with the recipient/device if necessary
         // no need to establish a session with ourselves (and our own current device)
-        if self
+        // the record is kept, as its archived sessions may still decrypt messages in flight
+        if !self
             .protocol_store
             .load_session(&recipient_protocol_address)
             .await?
-            .is_none()
+            .is_some_and(|record| content.can_send_with(&record))
         {
             info!(
                 "establishing new session with {}",
@@ -1267,9 +1279,33 @@ where
     }
 }
 
+/// Whether the server has no pre-keys for a linked device, which only rules out
+/// that device. For the primary device, it means the account itself is gone.
+fn is_linked_device_gone(
+    device_id: DeviceId,
+    error: &MessageSenderError,
+) -> bool {
+    device_id != *DEFAULT_DEVICE_ID
+        && matches!(error, MessageSenderError::NotFound { .. })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_missing_linked_device_is_skipped() {
+        let linked = DeviceId::new(2).unwrap();
+        let not_found = MessageSenderError::NotFound {
+            service_id: ServiceId::Aci(uuid::Uuid::nil().into()),
+        };
+        assert!(is_linked_device_gone(linked, &not_found));
+        assert!(!is_linked_device_gone(*DEFAULT_DEVICE_ID, &not_found));
+        assert!(!is_linked_device_gone(
+            linked,
+            &MessageSenderError::ServiceError(ServiceError::Unauthorized)
+        ));
+    }
 
     #[test]
     fn urgent_reaches_the_wire_under_its_own_name() {
