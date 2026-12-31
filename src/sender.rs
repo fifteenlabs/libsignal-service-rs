@@ -462,6 +462,36 @@ where
         result
     }
 
+    /// Send a message `content` to a single `recipient` without a sent transcript
+    /// to our other devices.
+    ///
+    /// For a message they learn about some other way, such as the delete of a
+    /// story: each viewer gets their own, and one recipient update tells our
+    /// devices about all of them.
+    #[tracing::instrument(
+        skip(self, unidentified_access, message),
+        fields(unidentified_access = unidentified_access.is_some(), recipient = recipient.service_id_string()),
+    )]
+    pub async fn send_message_without_transcript(
+        &mut self,
+        recipient: &ServiceId,
+        unidentified_access: Option<&UnidentifiedAccess>,
+        message: impl Into<ContentBody>,
+        timestamp: u64,
+        urgent: bool,
+    ) -> SendMessageResult {
+        self.try_send_message(
+            *recipient,
+            unidentified_access,
+            &message.into(),
+            timestamp,
+            false,
+            false,
+            urgent,
+        )
+        .await
+    }
+
     /// Send a message to the recipients in a group.
     ///
     /// Recipients are a list of tuples, each containing:
